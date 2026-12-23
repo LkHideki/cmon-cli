@@ -90,10 +90,14 @@ them on first use.
 **Claude Code's login is read-only.** cmon reads its access token and never redeems or
 stores its `refresh_token`: Anthropic rotates refresh tokens on use, so a second client
 spending it would log Claude Code out (cmon 0.5 did exactly that). Claude Code renews its
-own token whenever it runs; if it has expired because Claude Code hasn't run for a while,
-cmon says so and makes no request. After a `401` it re-reads Claude Code's credential once,
-in case it was renewed meanwhile. The refresh chain older versions kept in the vault
-(`claude-oauth-auto`) is deleted on first run.
+own token whenever it runs; if it has expired because Claude Code hasn't run for a while, or
+the API rejects it with a `401`, cmon runs one small `claude -p` (the same request as
+[`cmon keepalive`](#config), whatever the `keepalive` setting) and reads the renewed token. That
+counts towards your limits, by under 1,000 tokens, and starts a 5h window if none is running.
+`now`, `collect` and `watch` wait up to 30 s for it, `status --live` (cmon Bar) up to 8 s, and
+plain `status` leaves it running in the background. A failed attempt is retried after 10 minutes
+at the earliest; see `~/.cmon/keepalive.log`. `cmon doctor` only reports an expired token.
+The refresh chain older versions kept in the vault (`claude-oauth-auto`) is deleted on first run.
 
 In short, with Claude Code logged in you need nothing. Without it, `cmon token set` stores the token securely
 on any system. Settings and step 1 can also live in `~/.cmon/.env` (see `.env.example`);
@@ -932,8 +936,8 @@ if that's your case. Prefer manual cron? Still works:
   responds with 403.
 - **Resilience**: `fetch` retries on 429/5xx/network with backoff (respects a clamped
   `Retry-After`); 401/403 fail with a clear message, but `watch` turns a 403 into an adaptive
-  backoff (see above) rather than giving up, and token resolution self-heals a dead refresh
-  chain from the Claude Code credential. `collect` deduplicates very close readings
+  backoff (see above) rather than giving up, and an expired or rejected Claude Code token
+  is renewed through `claude -p` (see [Claude Code credential](#token)). `collect` deduplicates very close readings
   (`CMON_DEDUP_SECS`, default 60s; `--force` ignores) and exits with code ≠ 0 on failure, so
   cron logs the error instead of silencing it.
 

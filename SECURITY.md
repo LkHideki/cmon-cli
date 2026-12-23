@@ -26,7 +26,8 @@ These are the parts where a bug is a security bug rather than a plain one:
   environment. It must never show up in output, logs, caches, the database or error messages, and
   never be written in clear text unless `CMON_ALLOW_PLAINTEXT_KEYRING=1` says so.
 - **Claude Code's login.** cmon never redeems or stores Claude Code's refresh token; doing so would
-  log Claude Code out.
+  log Claude Code out. When the access token has expired or is rejected, cmon runs the `claude`
+  command, and Claude Code renews its own login.
 - **Usage data.** `~/.cmon` holds project names, session ids and costs. Only `sync_dir`, which the
   user sets, copies them anywhere else, along with the Claude account id and the device name (the
   hostname unless `device_name` is set).

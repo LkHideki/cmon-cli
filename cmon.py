@@ -7,7 +7,8 @@ Token, resolved in order:
      Secret Service (Linux) —, saved once with `cmon token set`;
   3. Claude Code credentials, if you're logged in (zero friction).
 Claude Code's credentials are only ever read: cmon never refreshes them (refresh tokens
-rotate on use, so doing so would log Claude Code out). Claude Code renews its own token.
+rotate on use, so doing so would log Claude Code out). When that token has expired or is rejected,
+cmon runs one small `claude -p`, and Claude Code renews its own token.
 
   cmon now         # current usage + reset + rate/projection (--advice adds pacing tips)
   cmon collect     # save 1 snapshot to database (run via cron every ~20min)
@@ -484,19 +485,64 @@ def _resolve_token() -> tuple[str | None, str | None, int | None]:
     return (CC_SOURCE, tok, exp) if tok else (None, None, None)
 
 
-def get_token() -> tuple[str, str]:
+def get_token(renew_wait: float | None = None) -> tuple[str, str]:
     """(source, token) for the usage API. Raises FetchError (never exits): watch/status/the
-    menu bar render it as an offline state instead of dying."""
+    menu bar render it as an offline state instead of dying. RENEW_WAIT: see _renew_token."""
     import time
     src, tok, exp = _resolve_token()
     if not tok:
         raise FetchError("no token — log in to Claude Code, run 'cmon token set', "
                          "or set CLAUDE_OAUTH_TOKEN.", transient=False)
     if exp is not None and exp / 1000 <= time.time():
+        if new := _renew_token(tok, renew_wait):
+            return src, new
         raise FetchError("Claude Code's access token has expired; it renews the next time Claude "
-                         "Code runs (any prompt). cmon never refreshes it itself — that would log "
-                         "Claude Code out.")
+                         "Code runs (any prompt)." + _renew_hint(renew_wait))
     return src, tok
+
+
+RENEW_STAMP = os.path.join(CMON_HOME, "renew.stamp")  # mtime = last renewal attempt
+RENEW_RETRY_S = 600    # between attempts: a logged-out or offline claude fails every time
+RENEW_WAIT_S = 30      # how long now/collect/watch wait for the new token
+RENEW_WAIT_LIVE_S = 8  # 'status --live': with its ~20 s of requests, under cmon Bar's 30 s kill
+
+
+def _renew_token(old: str, wait: float | None) -> str | None:
+    """Have Claude Code renew its own login by running 'cmon keepalive' (one small claude -p), and
+    return the token that replaces OLD, or None if it isn't there within WAIT seconds. wait=0 only
+    starts it; wait=None does nothing. It runs detached: killing claude between redeeming the
+    refresh token and saving the new one could log Claude Code out."""
+    import time
+    if wait is None or not _claude_bin():
+        return None
+    age = _stamp_age(RENEW_STAMP)
+    proc = None
+    if age is None or age >= RENEW_RETRY_S:
+        # The ping also opens a 5h window, so it counts as a keepalive attempt too.
+        proc = _spawn_ping(RENEW_STAMP, KEEPALIVE_STAMP)
+        if proc is None:
+            return None
+    elif age >= KEEPALIVE_TIMEOUT_S:
+        return None  # the last attempt is over and didn't help
+    # else another cmon (bar, collect) has just started one: wait for its result
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        done = proc is not None and proc.poll() is not None  # before the read, so none is missed
+        new, exp = _claude_code_token()
+        if new and new != old and (exp is None or exp / 1000 > time.time()):
+            return new
+        if done:
+            return None
+        time.sleep(0.5)
+    return None
+
+
+def _renew_hint(wait: float | None) -> str:
+    if wait is None:
+        return ""
+    if not _claude_bin():
+        return " cmon couldn't start that itself: the claude command wasn't found."
+    return f" cmon tried that itself; if this persists, see {KEEPALIVE_LOG}."
 
 
 def _mask(tok: str) -> str:
@@ -833,16 +879,17 @@ def _without_token(text: str, tok: str | None) -> str:
     return re.sub(r"(Bearer\s+)[^\s'\"]+", r"\1<token>", text)
 
 
-def fetch(retries: int = RETRIES, timeout: float = 30) -> dict:
+def fetch(retries: int = RETRIES, timeout: float = 30, renew_wait: float | None = RENEW_WAIT_S) -> dict:
     """Query usage endpoint with retry/backoff. Raises FetchError with user-readable message —
     401/403 fail immediately (no point retrying); 429 and 5xx and network errors retry
-    with exponential backoff (respecting Retry-After)."""
+    with exponential backoff (respecting Retry-After). An expired or rejected Claude Code token
+    is renewed through 'claude -p' first, waiting up to RENEW_WAIT seconds (see _renew_token)."""
     import time
 
     import requests
     last, reread = "?", False
     s = _session()  # trust_env=False: don't leak the Bearer token through an ambient proxy
-    src, tok = get_token()
+    src, tok = get_token(renew_wait)
     attempt = 0
     while attempt < retries:
         headers = {"Authorization": f"Bearer {tok}",
@@ -855,6 +902,8 @@ def fetch(retries: int = RETRIES, timeout: float = 30) -> dict:
                 if src == CC_SOURCE and not reread:
                     reread = True
                     new, _exp = _claude_code_token()
+                    if new == tok:
+                        new = _renew_token(tok, renew_wait)
                     if new and new != tok:
                         tok = new
                         continue
@@ -2988,28 +3037,41 @@ def _keepalive_check(rows) -> None:
     because the ping takes seconds and status (menu bar) and collect (DB lock) must not wait."""
     if _read_config().get("keepalive") != "on" or not _window_parked(rows):
         return
+    age = _stamp_age(KEEPALIVE_STAMP)
+    if age is None or age >= KEEPALIVE_RETRY_S:
+        _spawn_ping(KEEPALIVE_STAMP)
+
+
+def _stamp_age(path: str) -> float | None:
+    """Seconds since the stamp file was touched; None if it's missing or dated in the future."""
     try:
-        if 0 <= datetime.now(UTC).timestamp() - os.path.getmtime(KEEPALIVE_STAMP) < KEEPALIVE_RETRY_S:
-            return
+        age = datetime.now(UTC).timestamp() - os.path.getmtime(path)
     except OSError:
-        pass
+        return None
+    return age if age >= 0 else None
+
+
+def _spawn_ping(*stamps: str):
+    """Touch STAMPS and start a detached 'cmon keepalive', logging to KEEPALIVE_LOG. Returns the
+    process, or None if it couldn't start."""
     try:
-        _private_dir(os.path.dirname(KEEPALIVE_STAMP))
-        with open(KEEPALIVE_STAMP, "w"):
-            pass
+        for stamp in stamps:
+            _private_dir(os.path.dirname(stamp))
+            with open(stamp, "w"):
+                pass
         log = os.open(KEEPALIVE_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
-            subprocess.Popen([sys.executable, os.path.abspath(__file__), "keepalive"],
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+            return subprocess.Popen([sys.executable, os.path.abspath(__file__), "keepalive"],
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
         finally:
             os.close(log)
     except OSError as e:
         print(f"cmon: keepalive not started: {e}", file=sys.stderr)
+        return None
 
 
 def _keepalive_check_cached() -> None:
-    """For a failed fetch. An idle Claude Code lets its token expire, which blinds the fetch, and
-    the ping is also what renews the token: without this the chain never restarts after a sleep."""
+    """For a failed fetch, which can't say whether the window is parked: go by the cached reset."""
     if got := _read_cache():
         _keepalive_check(got[0])
 
@@ -3063,7 +3125,7 @@ def _status_fetch():
     except OSError:
         pass
     try:
-        rows = limits(fetch(retries=1, timeout=STATUS_TIMEOUT_S))
+        rows = limits(fetch(retries=1, timeout=STATUS_TIMEOUT_S, renew_wait=0))
     except FetchError:
         _keepalive_check_cached()
         try:
@@ -3090,7 +3152,7 @@ def _status_rows(live: bool):
     with nothing cached. age_s is 0 for rows just fetched."""
     if live:
         try:
-            rows = limits(fetch(retries=2, timeout=10))  # explicit refresh: bounded, ~20 s worst case
+            rows = limits(fetch(retries=2, timeout=10, renew_wait=RENEW_WAIT_LIVE_S))  # bounded: under 30 s
         except FetchError:
             _keepalive_check_cached()
             return None
@@ -5007,7 +5069,7 @@ def _doctor_api(offline: bool) -> dict:
     if offline:
         return _check("api", name, "skip", "--offline")
     try:
-        rows = limits(fetch(retries=2, timeout=10))
+        rows = limits(fetch(retries=2, timeout=10, renew_wait=None))  # nor spend a request
     except FetchError as e:
         msg = str(e)
         if msg.startswith("403"):

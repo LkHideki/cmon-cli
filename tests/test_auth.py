@@ -84,6 +84,80 @@ def test_401_rereads_claude_code_once_without_spending_a_retry(auth, monkeypatch
     assert calls == [("GET", "Bearer cc-1"), ("GET", "Bearer cc-2")]
 
 
+@pytest.fixture
+def renewal(auth, monkeypatch):
+    """A 'claude -p' that renews Claude Code's login as soon as it starts."""
+    _vault, creds, _calls, _ = auth
+    spawned = []
+
+    class Proc:
+        def poll(self):
+            return 0
+
+    def popen(cmd, **kw):
+        spawned.append((cmd, kw))
+        if renewal_works:
+            creds.update(accessToken="cc-2", expiresAt=int((time.time() + 3600) * 1000))
+        return Proc()
+
+    renewal_works = [True]
+    monkeypatch.setattr(cmon, "_claude_bin", lambda: "/bin/claude")
+    monkeypatch.setattr(cmon.subprocess, "Popen", popen)
+    return spawned, renewal_works
+
+
+def test_expired_token_is_renewed_through_claude(auth, renewal):
+    _vault, creds, calls, responses = auth
+    creds["expiresAt"] = int((time.time() - 60) * 1000)
+    responses += [Resp(200, {"limits": []})]
+    assert cmon.fetch(retries=1) == {"limits": []}
+    assert calls == [("GET", "Bearer cc-2")]
+    (cmd, kw), = renewal[0]
+    assert cmd[-1] == "keepalive" and kw["start_new_session"] is True
+
+
+def test_rejected_token_is_renewed_through_claude(auth, renewal):
+    _vault, _creds, calls, responses = auth
+    responses += [Resp(401), Resp(200, {"limits": []})]
+    assert cmon.fetch(retries=1) == {"limits": []}
+    assert calls == [("GET", "Bearer cc-1"), ("GET", "Bearer cc-2")]
+    assert len(renewal[0]) == 1
+
+
+def test_failed_renewal_is_not_repeated_until_the_cooldown(auth, renewal, monkeypatch):
+    _vault, creds, calls, _ = auth
+    spawned, works = renewal
+    works.clear()
+    creds["expiresAt"] = int((time.time() - 60) * 1000)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    for wait in (5, 0.05, 0):  # the menu bar and collect keep asking
+        with pytest.raises(cmon.FetchError, match="keepalive.log"):
+            cmon.fetch(retries=1, renew_wait=wait)
+    assert len(spawned) == 1 and calls == []
+
+    old = time.time() - cmon.RENEW_RETRY_S - 1
+    cmon.os.utime(cmon.RENEW_STAMP, (old, old))
+    works.append(True)
+    assert cmon.get_token(5) == (cmon.CC_SOURCE, "cc-2")
+    assert len(spawned) == 2
+
+
+def test_renewal_counts_as_the_keepalive_ping(auth, renewal):
+    _vault, creds, _calls, _ = auth
+    cmon._write_config({"keepalive": "on"})
+    creds["expiresAt"] = int((time.time() - 60) * 1000)
+    cmon.get_token(5)
+    cmon._keepalive_check([("session", "Current session", 0.0, None, False)])
+    assert len(renewal[0]) == 1
+
+
+def test_doctor_does_not_renew(auth, renewal):
+    _vault, creds, _calls, _ = auth
+    creds["expiresAt"] = int((time.time() - 60) * 1000)
+    assert cmon._doctor_api(offline=False)["status"] == "fail"
+    assert renewal[0] == []
+
+
 def test_401_with_unchanged_token_reports_source(auth):
     _vault, _creds, calls, responses = auth
     responses += [Resp(401)]

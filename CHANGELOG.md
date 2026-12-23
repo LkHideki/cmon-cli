@@ -7,6 +7,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **An expired Claude Code login renews itself.** When Claude Code's access token has expired or is
+  rejected, `now`, `collect`, `watch`, `status` and cmon Bar run one small `claude -p`, which makes
+  Claude Code renew its own token, and carry on. Before, they failed until you ran Claude Code,
+  even with `keepalive` on, which only acts once the 5h window has ended. The request counts
+  towards your limits, by under 1,000 tokens; a failed attempt is retried after 10 minutes at the
+  earliest. cmon still never touches the refresh token.
+
 ## [0.9.1] — 2026-11-11
 
 The project is ready for outside contributions. The `cmon` command and the database are unchanged

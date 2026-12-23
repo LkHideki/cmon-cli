@@ -30,14 +30,15 @@ def test_expired_cache_offline_fetches_once_then_backs_off(status_env, monkeypat
     cmon._write_cache(_rows(timedelta(minutes=-5)), datetime.now(UTC) - timedelta(hours=1))
     calls = []
 
-    def offline(retries, timeout):
-        calls.append(timeout)
+    def offline(retries, timeout, renew_wait):
+        calls.append((timeout, renew_wait))
         raise cmon.FetchError("network down")
 
     monkeypatch.setattr(cmon, "fetch", offline)
     for _ in range(3):
         cmon.status(Namespace(live=False, json=True))
-    assert calls == [cmon.STATUS_TIMEOUT_S]  # one short attempt, then the cache is served
+    # One short attempt that doesn't wait for a token renewal, then the cache is served.
+    assert calls == [(cmon.STATUS_TIMEOUT_S, 0)]
     out = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert all(not o["offline"] and o["age_s"] >= 3600 for o in out)
 
