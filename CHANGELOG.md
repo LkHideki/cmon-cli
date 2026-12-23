@@ -7,6 +7,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-23
+
+cmon keeps working when Claude Code's login expires, instead of waiting for you to run Claude Code.
+
+### Upgrading
+
+- Nothing to do beyond `git pull && make install`. cmon may now send a small request by itself even
+  with `keepalive` off, but only when Claude Code's token has expired or is rejected.
+
 ### Added
 
 - **An expired Claude Code login renews itself.** When Claude Code's access token has expired or is
