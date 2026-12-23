@@ -137,13 +137,14 @@ def test_token_lookup_crash_is_a_failure_not_a_traceback(monkeypatch):
 def test_api_ok_lists_the_windows(monkeypatch):
     seen = {}
 
-    def fake(retries, timeout):
-        seen.update(retries=retries, timeout=timeout)
+    def fake(retries, timeout, renew_wait):
+        seen.update(retries=retries, timeout=timeout, renew_wait=renew_wait)
         return {"limits": [{"kind": "session", "percent": 12.4}, {"kind": "weekly_all", "percent": 40}]}
     monkeypatch.setattr(cmon, "fetch", fake)
     c = cmon._doctor_api(offline=False)
     assert c["status"] == "ok" and c["detail"] == "Current session 12%, All models 40%"
-    assert seen == {"retries": 2, "timeout": 10}  # the budget 'status --live' had in make doctor
+    # The budget 'status --live' had in make doctor, and no claude -p: doctor only diagnoses.
+    assert seen == {"retries": 2, "timeout": 10, "renew_wait": None}
     assert not os.path.exists(cmon.CACHE)  # a diagnosis stores nothing
 
 
@@ -172,7 +173,7 @@ def test_api_failure_never_carries_the_token(monkeypatch, tok):
         s = requests.Session()
         s.trust_env = False
         return s
-    monkeypatch.setattr(cmon, "get_token", lambda: ("env CLAUDE_OAUTH_TOKEN", tok))
+    monkeypatch.setattr(cmon, "get_token", lambda _wait=None: ("env CLAUDE_OAUTH_TOKEN", tok))
     monkeypatch.setattr(cmon, "_session", session)  # conftest still blocks every socket
     monkeypatch.setattr("time.sleep", lambda _s: None)
     c = cmon._doctor_api(offline=False)
